@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Account, CallStatus, GitInfo, Flow, Limit, ToolCall, TurnInfo, Usage } from '../types'
+import type { Account, CallStatus, GitInfo, Flow, Limit, Setup, ToolCall, TurnInfo, Usage } from '../types'
 
 const PANE = 'dashboard'
 const MAX_CALLS = 200
@@ -14,6 +14,8 @@ const USAGE_EVERY_MS = 15_000
 const TICK_EVERY_MS = 30_000
 const BAR_MIN = 8
 const BAR_MAX = 22
+/** What the session has loaded changes rarely: a prompt rereads it, and this timer under it. */
+const SETUP_EVERY_MS = 60_000
 const PANE_ROWS = 30
 /** Rows the flow diagram always takes: its rule and eight rows of nodes. */
 const FLOW_ROWS = 9
@@ -54,6 +56,7 @@ const EMPTY_FLOW: Flow = {
   done: null,
 }
 const flowState = atom({ plugin: 'session-dashboard', key: 'flow' } as const, EMPTY_FLOW, { shape: 'flow-2' })
+const setup = atom({ plugin: 'session-dashboard', key: 'setup' } as const, null, { shape: 'setup-1' })
 const turn = atom({ plugin: 'session-dashboard', key: 'turn' } as const, { n: 0, startedAt: 0, isRunning: false })
 
 // ───────────────────────── helpers ─────────────────────────
@@ -284,6 +287,73 @@ async function refreshUsage($: EngineInterface, isConfirmed = false): Promise<vo
   }
 }
 
+// ───────────────────────── setup ─────────────────────────
+
+/** How many settings hooks a `hooks` settings value holds, and the events they stand on. */
+function countHooks(value: unknown): { hooks: number; hookEvents: string[] } {
+  let hooks = 0
+  const hookEvents: string[] = []
+  if (value !== null && typeof value === 'object') {
+    for (const [event, entries] of Object.entries(value as Record<string, unknown>)) {
+      let here = 0
+      for (const entry of Array.isArray(entries) ? entries : []) {
+        const inner = (entry as { hooks?: unknown } | null)?.hooks
+        here += Array.isArray(inner) ? inner.length : 0
+      }
+      if (here > 0) hookEvents.push(event)
+      hooks += here
+    }
+  }
+
+  return { hooks, hookEvents }
+}
+
+/**
+ * Reads where the session runs and what it has loaded. Each source is read on
+ * its own: one that fails leaves its last figures standing.
+ */
+async function refreshSetup($: EngineInterface): Promise<void> {
+  const prev = await read($, setup)
+  const next: Setup = { ...(prev ?? { cwd: '' }) }
+  try {
+    next.cwd = await $.session.cwd()
+    next.home = await $.env.get('HOME')
+  } catch {
+    // keep the last known folder
+  }
+  try {
+    // `summary` is estimated locally: no token-count request is sent for it.
+    const breakdown = (await $.session.usage({ breakdown: 'summary' })).context.breakdown
+    if (breakdown !== undefined) {
+      next.mcpTools = breakdown.mcpTools.length
+      next.mcpServers = new Set(breakdown.mcpTools.map(tool => tool.serverName)).size
+      next.agents = breakdown.agents.length
+      next.skills = breakdown.skills?.totalSkills ?? 0
+      next.commands = breakdown.slashCommands?.totalCommands
+    }
+  } catch {
+    // keep the last counts
+  }
+  if (next.mcpTools === undefined) {
+    try {
+      // No breakdown: count the MCP tools the model has, by the server in `mcp__<server>__<tool>`.
+      const tools = (await $.tool.list()).filter(tool => tool.mcp)
+      next.mcpTools = tools.length
+      next.mcpServers = new Set(tools.map(tool => tool.name.split('__')[1] ?? tool.name)).size
+    } catch {
+      // keep the last counts
+    }
+  }
+  try {
+    Object.assign(next, countHooks(await $.settings.read({ key: 'hooks' })))
+  } catch {
+    // keep the last count
+  }
+  if (JSON.stringify(prev) !== JSON.stringify(next)) {
+    await update($, setup, () => next)
+  }
+}
+
 // ───────────────────────── lifecycle flow ─────────────────────────
 
 /**
@@ -322,12 +392,14 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'dash',
-      description: 'Open the Dashboard pane (account, limits, git, tool calls, flow)',
+      description: 'Open the Dashboard pane (account, limits, flow, folder, git, tool calls)',
     })
     void $.ui.open({ id: PANE, title: 'Dashboard', rows: PANE_ROWS, columns: PANE_COLUMNS })
     void refreshGit($)
     void refreshAccount($)
     void refreshModel($)
+    void refreshSetup($)
+    $.clock.every(SETUP_EVERY_MS, () => void refreshSetup($))
     $.clock.every(GIT_EVERY_MS, () => void refreshGit($))
     $.clock.every(GIT_EVERY_MS, () => void refreshModel($))
     $.clock.every(ACCOUNT_EVERY_MS, () => void refreshAccount($))
@@ -341,6 +413,7 @@ export const register: Register = on => {
     const opened = await $.ui.open({ id: PANE, title: 'Dashboard', rows: PANE_ROWS, columns: PANE_COLUMNS })
     void refreshGit($)
     void refreshAccount($)
+    void refreshSetup($)
 
     return { text: opened.isPlaced ? 'Dashboard opened.' : `Dashboard not shown: ${opened.reason}` }
   }).catch(() => ({ text: 'Could not open the Dashboard.' }))
@@ -358,6 +431,7 @@ export const register: Register = on => {
     void refreshAccount($)
     void refreshGit($)
     void refreshModel($)
+    void refreshSetup($)
     void update($, tick, n => n + 1)
 
     return next(e)
@@ -523,6 +597,7 @@ export const register: Register = on => {
     await read($, tick) // redraw on the tick, so the countdowns below stay current
     const flow: Flow = await read($, flowState)
     const turnInfo: TurnInfo = await read($, turn)
+    const loaded: Setup | null = await read($, setup)
     const top: JSX.Element[] = []
     const row = (...spans: (JSX.Element | string | false | undefined)[]) => <Text wrap="truncate">{spans}</Text>
     const label = (text: string) => <Text dimColor>{text.padEnd(GUTTER)}</Text>
@@ -587,36 +662,76 @@ export const register: Register = on => {
       )
     }
 
-    // git: the branch and sync on the section's rule, the changed files by name under it
-    const gitRows: JSX.Element[] = []
-    if (info !== null) {
-      if (!info.isRepo) {
-        gitRows.push(gap, section('GIT', 'not a repo'))
-      } else {
-        const sync = `${info.ahead > 0 ? ` ↑${info.ahead}` : ''}${info.behind > 0 ? ` ↓${info.behind}` : ''}`
-        // Counts by kind of change, not the file names: the row stays one line however many files changed.
-        const kinds: { name: string; color: string; count: number }[] = [
-          { name: 'modified', color: 'yellow', count: 0 },
-          { name: 'added', color: 'green', count: 0 },
-          { name: 'deleted', color: 'red', count: 0 },
-          { name: 'renamed', color: 'cyan', count: 0 },
-          { name: 'untracked', color: 'magenta', count: 0 },
-          { name: 'conflict', color: 'red', count: 0 },
-        ]
-        for (const line of info.files) {
-          const code = line.slice(0, 2)
-          const at = code === '??' ? 4 : /U|AA|DD/.test(code) ? 5 : code.includes('R') ? 3 : code.includes('D') ? 2 : code.includes('A') ? 1 : 0
-          kinds[at]!.count += 1
+    // info: one section for where the session runs and what it has loaded. The
+    // folder rides on the rule; under it one row for git and one row of counts.
+    // A row is a run of facts joined by dots: one that does not fit is left out, never cut in half.
+    type Fact = { text: string; color?: string; isBold?: boolean; isDim?: boolean; lead?: string }
+    const facts = (all: Fact[]) => {
+      const spans: JSX.Element[] = []
+      let used = 0
+      for (const one of all) {
+        const length = (one.lead?.length ?? 0) + one.text.length + (spans.length > 0 ? 3 : 0)
+        if (used + length > width) break
+        used += length
+        if (spans.length > 0) spans.push(<Text dimColor>{' · '}</Text>)
+        if (one.lead !== undefined) spans.push(<Text bold>{one.lead}</Text>)
+        spans.push(<Text color={one.color} bold={one.isBold} dimColor={one.isDim}>{one.text}</Text>)
+      }
+
+      return row(...spans)
+    }
+    const infoRows: JSX.Element[] = []
+    if (loaded !== null || info !== null) {
+      let dir = ''
+      if (loaded !== null) {
+        const home = loaded.home
+        const folder = home !== undefined && home !== '/' && (loaded.cwd === home || loaded.cwd.startsWith(home + '/')) ? '~' + loaded.cwd.slice(home.length) : loaded.cwd
+        // A long path keeps its end, the part that tells one project from another.
+        const room = Math.max(4, width - 7)
+        dir = folder.length > room ? '…' + folder.slice(folder.length - room + 1) : folder
+      }
+      infoRows.push(gap, section('INFO', dir))
+      if (info !== null) {
+        if (!info.isRepo) {
+          infoRows.push(facts([{ text: 'not a git repo', isDim: true }]))
+        } else {
+          const sync = `${info.ahead > 0 ? ` ↑${info.ahead}` : ''}${info.behind > 0 ? ` ↓${info.behind}` : ''}`
+          // Counts by kind of change, not the file names: the row stays one line however many files changed.
+          const kinds: { name: string; color: string; count: number }[] = [
+            { name: 'modified', color: 'yellow', count: 0 },
+            { name: 'added', color: 'green', count: 0 },
+            { name: 'deleted', color: 'red', count: 0 },
+            { name: 'renamed', color: 'cyan', count: 0 },
+            { name: 'untracked', color: 'magenta', count: 0 },
+            { name: 'conflict', color: 'red', count: 0 },
+          ]
+          for (const line of info.files) {
+            const code = line.slice(0, 2)
+            const at = code === '??' ? 4 : /U|AA|DD/.test(code) ? 5 : code.includes('R') ? 3 : code.includes('D') ? 2 : code.includes('A') ? 1 : 0
+            kinds[at]!.count += 1
+          }
+          infoRows.push(
+            facts([
+              { text: `${info.branch}${sync}`, isBold: true, color: sync !== '' ? 'yellow' : undefined },
+              ...(info.files.length === 0
+                ? [{ text: '✓ clean', color: 'green' }]
+                : kinds.filter(kind => kind.count > 0).map(kind => ({ text: `${kind.count} ${kind.name}`, color: kind.color }))),
+            ]),
+          )
         }
-        const seen = kinds.filter(kind => kind.count > 0)
-        gitRows.push(gap, section('GIT', `${info.branch}${sync}`, sync !== '' ? 'yellow' : undefined))
-        gitRows.push(
-          info.files.length === 0
-            ? row(<Text color="green">✓</Text>, <Text dimColor> clean</Text>)
-            : row(
-                <Text bold>{`${info.files.length} changed`}</Text>,
-                ...seen.flatMap(kind => [<Text dimColor>{'  ·  '}</Text>, <Text color={kind.color}>{`${kind.count} ${kind.name}`}</Text>]),
-              ),
+      }
+      if (loaded !== null) {
+        const count = (n: number | undefined, one: string, many = one + 's'): Fact[] =>
+          n === undefined ? [] : [{ lead: n > 0 ? String(n) : undefined, text: n > 0 ? ` ${n === 1 ? one : many}` : `0 ${many}`, isDim: true }]
+        // most telling first
+        infoRows.push(
+          facts([
+            ...count(loaded.mcpServers, 'mcp', 'mcp'),
+            ...count(loaded.skills, 'skill'),
+            ...count(loaded.hooks, 'hook'),
+            ...count(loaded.agents, 'agent'),
+            ...count(loaded.mcpTools, 'tool'),
+          ]),
         )
       }
     }
@@ -625,7 +740,7 @@ export const register: Register = on => {
     const rule = section('TOOLS', totals)
 
     // The sections above have a fixed height; the tool list at the bottom takes what is left.
-    const callRoom = Math.max(1, rows - top.length - 1 - FLOW_ROWS - gitRows.length - 2)
+    const callRoom = Math.max(1, rows - top.length - 1 - FLOW_ROWS - infoRows.length - 2)
     const shown = list.slice(-callRoom)
 
     // ── flow: a fixed diagram of the harness's stages; only the marks and counts change ──
@@ -674,8 +789,8 @@ export const register: Register = on => {
         pieces: [
           dim('└┬ '),
           node('model', flow.isModelOn, flow.model),
-          // which model the main loop runs, kept short so the rail never moves
-          ...(modelName !== '' ? [{ text: ` ${modelName.length > 18 ? modelName.slice(0, 17) + '…' : modelName}`, isDim: true }] : []),
+          // which model the main loop runs, in yellow so it stands out; kept short so the rail never moves
+          ...(modelName !== '' ? [{ text: ` ${modelName.length > 18 ? modelName.slice(0, 17) + '…' : modelName}`, color: 'yellow', isBold: true }] : []),
           dim(' ←'),
         ],
         rail: '┐',
@@ -777,7 +892,7 @@ export const register: Register = on => {
         {gap}
         {flowRule}
         {flowRows}
-        {gitRows}
+        {infoRows}
         {gap}
         {rule}
         {shown.length === 0 && row(<Text dimColor>no tool calls yet</Text>)}
