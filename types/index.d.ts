@@ -77,6 +77,25 @@ export type Account = {
   org?: string
 }
 
+/**
+ * What the session is set up with: where it runs and how much it has loaded.
+ * A count is undefined until its source was read once.
+ */
+export type Setup = {
+  cwd: string
+  /** the home directory, so the pane can show the folder as `~/…` */
+  home?: string
+  mcpServers?: number
+  mcpTools?: number
+  skills?: number
+  commands?: number
+  /** settings hooks in force (user, project, local, policy), and the events they stand on */
+  hooks?: number
+  hookEvents?: string[]
+  /** custom agent types the Agent tool offers; built-in ones are not counted */
+  agents?: number
+}
+
 declare module 'claude-code' {
   interface PluginState {
     'session-dashboard': {
@@ -90,6 +109,7 @@ declare module 'claude-code' {
       tick: number
       flow: Shaped<Flow>
       turn: TurnInfo
+      setup: Shaped<Setup | null>
     }
   }
 }

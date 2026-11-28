@@ -40,6 +40,24 @@ const LOGIN = JSON.stringify({
   },
 })
 
+/** The part of a context breakdown the setup section counts. */
+const BREAKDOWN = {
+  mcpTools: [
+    { name: 'mcp__linear__create_issue', serverName: 'linear', tokens: 10, isLoaded: true },
+    { name: 'mcp__linear__list_issues', serverName: 'linear', tokens: 10, isLoaded: false },
+    { name: 'mcp__docs__search', serverName: 'docs', tokens: 10, isLoaded: true },
+  ],
+  agents: [{ agentType: 'reviewer', source: 'projectSettings', tokens: 5 }],
+  skills: { totalSkills: 12, includedSkills: 12, tokens: 100, skillFrontmatter: [] },
+  slashCommands: { totalCommands: 40, includedCommands: 40, tokens: 100 },
+} as never
+
+/** The merged `hooks` setting: two commands on PreToolUse, one on Stop. */
+const HOOKS = {
+  PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'a' }, { type: 'command', command: 'b' }] }],
+  Stop: [{ hooks: [{ type: 'command', command: 'c' }] }],
+}
+
 /** Stands in for the engine: every call the mod makes on `$`. */
 function engine(on: On, rateLimits: { kind: string; percentUsed: number; resetsAt?: string }[]) {
   on('command.register', () => ({ value: { command: 'dash' } }))
@@ -48,9 +66,16 @@ function engine(on: On, rateLimits: { kind: string; percentUsed: number; resetsA
   on('env.get', (_, e) => ({ value: e.name === 'CLAUDE_CONFIG_DIR' ? '/cfg' : '/home/u' }))
   on('fs.read', () => ({ value: LOGIN }))
   on('session.identity', () => ({ value: { kind: 'claude.ai', isVerified: false } }))
-  on('session.usage', () => ({
-    value: { startedAt: 0, context: { tokens: 340000, window: 1000000, percent: 34 }, rateLimits, cost: { usd: 0.42 } },
+  on('session.usage', (_, e) => ({
+    value: {
+      startedAt: 0,
+      context: { tokens: 340000, window: 1000000, percent: 34, ...(e?.breakdown !== undefined ? { breakdown: BREAKDOWN } : {}) },
+      rateLimits,
+      cost: { usd: 0.42 },
+    },
   }))
+  on('session.cwd', () => ({ value: '/home/u/Projects/session-dashboard' }))
+  on('settings.read', () => ({ value: { hooks: HOOKS } }))
   on('session.model', () => ({ value: 'Fable 5.2' }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('tool.call', () => ({ result: {} }))
@@ -81,8 +106,7 @@ test('the pane lines its rows up behind a label gutter', async ($, on) => {
     expect(shown).toContain('7d    ' + '━'.repeat(19) + '─'.repeat(3) + '  88%     reset 4d')
     expect(shown).toContain('ctx   ' + '━'.repeat(15) + '─'.repeat(7) + '  66%      340k/1M')
     expect(shown).toContain('USAGE ' + '─'.repeat(35) + ' % left')
-    expect(shown).toContain('GIT ' + '─'.repeat(36) + ' main ↑2')
-    expect(shown).toContain('2 changed  ·  1 modified  ·  1 untracked')
+    expect(shown).toContain('main ↑2 · 1 modified · 1 untracked')
     expect(shown).toContain('TOOLS ' + '─'.repeat(26) + ' 1 call · ~$0.42')
     expect(shown.some(line => /^✓ Bash +\d+\.\ds  git diff$/.test(line))).toBe(true)
     for (const line of shown) expect(line.length).toBeLessThanOrEqual(48)
@@ -186,6 +210,9 @@ test('the flow names the model, and a new prompt empties the tool list', async (
   let shown = await rows(ui)
   expect(shown.some(line => line.startsWith('model'))).toBe(false)
   expect(shown.some(line => /^└┬ . model Fable 5\.2 ←─+┐$/.test(line))).toBe(true)
+  // the model's name is the one yellow text in the diagram
+  const named = (await ui.findAll({ type: 'Text' })).filter(one => one.text === ' Fable 5.2')
+  expect(named.map(one => one.props.color)).toEqual(['yellow'])
   expect(shown.some(line => /Bash/.test(line))).toBe(true)
   await ui.unmount()
 
@@ -198,7 +225,7 @@ test('the flow names the model, and a new prompt empties the tool list', async (
   await ui.unmount()
 })
 
-test('the flow sits second, between the meters and git', async ($, on) => {
+test('the flow sits second, between the meters and the info section', async ($, on) => {
   engine(on, [{ kind: 'five_hour', percentUsed: 24 }])
 
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
@@ -208,11 +235,39 @@ test('the flow sits second, between the meters and git', async ($, on) => {
   const at = (test: (line: string) => boolean) => shown.findIndex(test)
   const ctx = at(line => line.startsWith('ctx '))
   const flow = at(line => line.startsWith('FLOW ─'))
-  const git = at(line => line.startsWith('GIT ─'))
+  const git = at(line => line.startsWith('INFO ─'))
   const tool = at(line => line.startsWith('TOOLS ─'))
   expect(ctx).toBeGreaterThan(-1)
   expect(flow).toBeGreaterThan(ctx)
   expect(git).toBeGreaterThan(flow)
   expect(tool).toBeGreaterThan(git)
   await ui.unmount()
+})
+
+test('one info section under the flow: the folder on its rule, a git row, a row of counts', async ($, on) => {
+  engine(on, [])
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+
+  const ui = await $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns: 50 }, surface: 'terminal' })
+  const shown = await rows(ui)
+  const at = (start: string) => shown.findIndex(line => line.startsWith(start))
+  expect(at('INFO ─')).toBeGreaterThan(at('FLOW ─'))
+  expect(at('TOOLS ─')).toBeGreaterThan(at('INFO ─'))
+  // git and setup no longer have sections of their own
+  expect(shown.some(line => /^(GIT|SETUP) ─/.test(line))).toBe(false)
+  expect(shown).toContain('INFO ' + '─'.repeat(16) + ' ~/Projects/session-dashboard')
+  expect(shown).toContain('main ↑2 · 1 modified · 1 untracked')
+  expect(shown).toContain('2 mcp · 12 skills · 3 hooks · 1 agent · 3 tools')
+  for (const line of shown) expect(line.length).toBeLessThanOrEqual(50)
+  await ui.unmount()
+
+  // a narrow pane keeps the end of the folder and drops the facts that do not fit
+  const narrow = await $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns: 30 }, surface: 'terminal' })
+  const tight = await rows(narrow)
+  expect(tight).toContain('INFO ─ …ects/session-dashboard')
+  expect(tight).toContain('main ↑2 · 1 modified')
+  expect(tight).toContain('2 mcp · 12 skills · 3 hooks')
+  for (const line of tight.filter(line => /mcp|INFO|main/.test(line))) expect(line.length).toBeLessThanOrEqual(30)
+  await narrow.unmount()
 })
