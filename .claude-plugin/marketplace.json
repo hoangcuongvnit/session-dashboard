@@ -1,0 +1,6 @@
+{
+  "name": "session-dashboard",
+  "description": "The session-dashboard mod for Claude Code.",
+  "owner": { "name": "hoangcuongvnit" },
+  "plugins": [{ "name": "session-dashboard", "source": "./" }]
+}

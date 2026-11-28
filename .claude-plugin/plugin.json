@@ -1,0 +1,8 @@
+{
+  "name": "session-dashboard",
+  "version": "0.1.0",
+  "description": "Dashboard beside the chat: usage limits, a live diagram of the harness's flow, git status and tool calls, plus a band above the prompt.",
+  "author": { "name": "hoangcuong" },
+  "license": "MIT",
+  "types": "./types/index.d.ts"
+}
