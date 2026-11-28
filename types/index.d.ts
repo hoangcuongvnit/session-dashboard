@@ -18,8 +18,10 @@ export type GitInfo = {
 }
 
 export type Limit = {
-  /** `five_hour`, `seven_day`, `spend_limit`, ... */
+  /** `five_hour`, `seven_day`, `spend_limit`, `weekly_scoped`, ... */
   kind: string
+  /** set on a limit scoped to one model: its short name, such as `fable` */
+  label?: string
   percentUsed: number
   resetsAt?: string
   /** true when read from the login's cached figures, not the last API response */

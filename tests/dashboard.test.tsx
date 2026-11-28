@@ -36,6 +36,10 @@ const LOGIN = JSON.stringify({
     utilization: {
       five_hour: { utilization: 40, resets_at: '2026-11-28T12:15:00Z' },
       seven_day: { utilization: 10, resets_at: '2026-12-01T10:00:00Z' },
+      limits: [
+        { kind: 'session', percent: 40, resets_at: '2026-11-28T12:15:00Z', scope: null },
+        { kind: 'weekly_scoped', percent: 43, resets_at: '2026-12-01T10:00:00Z', scope: { model: { id: null, display_name: 'Fable' }, surface: null } },
+      ],
     },
   },
 })
@@ -102,11 +106,12 @@ test('the pane lines its rows up behind a label gutter', async ($, on) => {
     const ui = await $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns: 48 }, surface })
     const shown = await rows(ui)
     expect(shown).toContain('Test User   Max 5x              test@example.com')
-    expect(shown).toContain('5h    ' + '━'.repeat(17) + '─'.repeat(5) + '  76%  reset 2h30m')
-    expect(shown).toContain('7d    ' + '━'.repeat(19) + '─'.repeat(3) + '  88%     reset 4d')
-    expect(shown).toContain('ctx   ' + '━'.repeat(15) + '─'.repeat(7) + '  66%      340k/1M')
-    expect(shown).toContain('USAGE ' + '─'.repeat(35) + ' % left')
-    expect(shown).toContain('main ↑2 · 1 modified · 1 untracked')
+    // two meters to a row; the model's own weekly limit comes from the login's cached figures
+    expect(shown).toContain('5h    ━─────  24% 2h30m  7d  ━─────  13% 4d')
+    expect(shown).toContain('fable ━━━───  43% 3d*    ctx ━━────  34% 340k/1M')
+    expect(shown.filter(line => /^(5h|7d|fable|ctx) .*%/.test(line))).toHaveLength(2)
+    expect(shown).toContain('USAGE ' + '─'.repeat(35) + ' % used')
+    expect(shown).toContain('⎇  main ↑2 · ±  1 modified · ?  1 untracked')
     expect(shown).toContain('TOOLS ' + '─'.repeat(26) + ' 1 call · ~$0.42')
     expect(shown.some(line => /^✓ Bash +\d+\.\ds  git diff$/.test(line))).toBe(true)
     for (const line of shown) expect(line.length).toBeLessThanOrEqual(48)
@@ -114,14 +119,15 @@ test('the pane lines its rows up behind a label gutter', async ($, on) => {
   }
 })
 
-test('a narrow pane shortens the bars and never overflows', async ($, on) => {
+test('a narrow pane shortens the bars, drops the notes and never overflows', async ($, on) => {
   engine(on, [{ kind: 'five_hour', percentUsed: 24, resetsAt: '2026-11-28T12:30:00Z' }])
 
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
 
   const ui = await $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns: 30 }, surface: 'terminal' })
   const shown = await rows(ui)
-  expect(shown).toContain('5h    ' + '━'.repeat(7) + '─'.repeat(2) + '  76%    2h30m')
+  expect(shown).toContain('5h    ━──  24%  fable ━──  43%')
+  expect(shown).toContain('ctx   ━──  34%')
   expect(shown.filter(line => /^(5h|ctx) /.test(line)).every(line => line.length <= 30)).toBe(true)
   await ui.unmount()
 })
@@ -133,29 +139,29 @@ test('before a live reading the pane falls back to the cached limits, marked *',
 
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   const shown = await rows(ui)
-  expect(shown.some(line => /^5h .* 60%  reset 2h15m\*$/.test(line))).toBe(true)
-  expect(shown.some(line => /^7d .* 90% +reset 3d\*$/.test(line))).toBe(true)
+  expect(shown.some(line => /^5h .* 40% 2h15m\* +7d .* 10% 3d\*$/.test(line))).toBe(true)
+  expect(shown.some(line => /^fable .* 43% 3d\* +ctx .* 34% 340k\/1M$/.test(line))).toBe(true)
   await ui.unmount()
 })
 
-test('the band is one short row of what is left', async ($, on) => {
+test('the band is one short row of what is used', async ($, on) => {
   engine(on, [{ kind: 'five_hour', percentUsed: 24 }])
 
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   await $.tool.call({ tool: 'Read', file_path: '/a/b/c.ts' })
 
   const ui = await $.ui.mount(BAND)
-  expect((await ui.find({ type: 'Text', text: /ctx/ }))?.text).toBe('5h 76%  ctx 66%  │  ~$0.42 · 1 tool')
+  expect((await ui.find({ type: 'Text', text: /ctx/ }))?.text).toBe('5h 24%  ctx 34%  │  ~$0.42 · 1 tool')
   await ui.unmount()
 })
 
-test('a window whose reset time has passed shows as full again', async ($, on) => {
+test('a window whose reset time has passed shows as unused again', async ($, on) => {
   engine(on, [{ kind: 'five_hour', percentUsed: 90, resetsAt: '2026-11-28T09:00:00Z' }])
 
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
 
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await rows(ui)).some(line => /^5h .* 100%  +just reset$/.test(line))).toBe(true)
+  expect((await rows(ui)).some(line => /^5h .*   0% reset /.test(line))).toBe(true)
   await ui.unmount()
 })
 
@@ -257,7 +263,7 @@ test('one info section under the flow: the folder on its rule, a git row, a row 
   // git and setup no longer have sections of their own
   expect(shown.some(line => /^(GIT|SETUP) ─/.test(line))).toBe(false)
   expect(shown).toContain('INFO ' + '─'.repeat(16) + ' ~/Projects/session-dashboard')
-  expect(shown).toContain('main ↑2 · 1 modified · 1 untracked')
+  expect(shown).toContain('⎇  main ↑2 · ±  1 modified · ?  1 untracked')
   expect(shown).toContain('2 mcp · 12 skills · 3 hooks · 1 agent · 3 tools')
   for (const line of shown) expect(line.length).toBeLessThanOrEqual(50)
   await ui.unmount()
@@ -266,7 +272,7 @@ test('one info section under the flow: the folder on its rule, a git row, a row 
   const narrow = await $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns: 30 }, surface: 'terminal' })
   const tight = await rows(narrow)
   expect(tight).toContain('INFO ─ …ects/session-dashboard')
-  expect(tight).toContain('main ↑2 · 1 modified')
+  expect(tight).toContain('⎇  main ↑2 · ±  1 modified')
   expect(tight).toContain('2 mcp · 12 skills · 3 hooks')
   for (const line of tight.filter(line => /mcp|INFO|main/.test(line))) expect(line.length).toBeLessThanOrEqual(30)
   await narrow.unmount()

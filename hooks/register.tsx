@@ -12,7 +12,7 @@ const ACCOUNT_EVERY_MS = 30_000
 const USAGE_EVERY_MS = 15_000
 /** Redraws the pane so the reset countdowns keep counting. */
 const TICK_EVERY_MS = 30_000
-const BAR_MIN = 8
+const BAR_MIN = 3
 const BAR_MAX = 22
 /** What the session has loaded changes rarely: a prompt rereads it, and this timer under it. */
 const SETUP_EVERY_MS = 60_000
@@ -22,9 +22,13 @@ const FLOW_ROWS = 9
 /** The column of the flow diagram's return rail. */
 const FLOW_RAIL = 46
 /** The dock width asked for: room for a label, a bar, a figure and a note. */
-const PANE_COLUMNS = 50
+const PANE_COLUMNS = 52
 /** Width of the label gutter every row starts with, so values line up. */
 const GUTTER = 6
+/** The mark that leads the git row's branch name. */
+const GIT_BRANCH_ICON = '⎇'
+/** How many meters share one row of the usage section. */
+const METER_COLUMNS = 2
 
 // Bump a shape tag when that value's fields change: old stored values are dropped.
 const calls = atom({ plugin: 'session-dashboard', key: 'calls' } as const, [], { shape: 'calls-1' })
@@ -88,16 +92,16 @@ function formatTokens(n: number): string {
   return String(n)
 }
 
-/** A thin meter: a heavy line for what is left, a light one for what is used. */
+/** A thin meter: a heavy line for what is used, a light one for what is left. */
 function meterParts(fraction: number, width: number): { full: string; empty: string } {
   const filled = Math.round(Math.min(1, Math.max(0, fraction)) * width)
 
   return { full: '━'.repeat(filled), empty: '─'.repeat(width - filled) }
 }
 
-/** Colour by how much is left: plenty green, getting low yellow, nearly out red. */
-function leftColor(percentLeft: number): string {
-  return percentLeft > 50 ? 'green' : percentLeft > 20 ? 'yellow' : 'red'
+/** Colour by how much is used: little green, getting high yellow, nearly out red. */
+function usedColor(percentUsed: number): string {
+  return percentUsed < 50 ? 'green' : percentUsed < 80 ? 'yellow' : 'red'
 }
 
 /** Time until a window resets, compact: `2h30m`, `4d3h`, `45m`. */
@@ -180,8 +184,12 @@ async function readLoginRecord($: EngineInterface): Promise<Record<string, unkno
   }
 }
 
-/** Five-hour / seven-day figures Claude Code cached in the login record, and when it fetched them. */
-function cachedLimits(record: Record<string, unknown> | undefined): { limits: Limit[]; fetchedAt: number } {
+/**
+ * Five-hour / seven-day figures Claude Code cached in the login record, and when
+ * it fetched them; plus the weekly limits scoped to one model (such as Fable),
+ * which only that record carries.
+ */
+function cachedLimits(record: Record<string, unknown> | undefined): { limits: Limit[]; scoped: Limit[]; fetchedAt: number } {
   const cache = record?.cachedUsageUtilization as { fetchedAtMs?: unknown; utilization?: Record<string, unknown> } | undefined
   const limits: Limit[] = []
   for (const kind of ['five_hour', 'seven_day']) {
@@ -191,7 +199,23 @@ function cachedLimits(record: Record<string, unknown> | undefined): { limits: Li
     }
   }
 
-  return { limits, fetchedAt: typeof cache?.fetchedAtMs === 'number' ? cache.fetchedAtMs : 0 }
+  const scoped: Limit[] = []
+  const listed = cache?.utilization?.limits
+  for (const one of (Array.isArray(listed) ? listed : []) as (Record<string, unknown> | null)[]) {
+    const scope = one?.scope as { model?: { display_name?: unknown } | null } | null | undefined
+    const name = asString(scope?.model?.display_name)
+    if (one?.kind === 'weekly_scoped' && name !== undefined && typeof one.percent === 'number') {
+      scoped.push({
+        kind: 'weekly_scoped',
+        label: name.toLowerCase().replace(/\s+/g, '').slice(0, GUTTER - 1),
+        percentUsed: one.percent,
+        resetsAt: asString(one.resets_at),
+        isCached: true,
+      })
+    }
+  }
+
+  return { limits, scoped, fetchedAt: typeof cache?.fetchedAtMs === 'number' ? cache.fetchedAtMs : 0 }
 }
 
 let lastRecord: Record<string, unknown> | undefined
@@ -271,7 +295,7 @@ async function applyUsage($: EngineInterface, figures: Figures, isConfirmed = fa
     tokens: figures.context.tokens,
     window: figures.context.window,
     usd: figures.cost?.usd,
-    limits,
+    limits: [...limits, ...cached.scoped],
   }
   const prev = await read($, usage)
   if (JSON.stringify(prev) !== JSON.stringify(next)) {
@@ -629,37 +653,55 @@ export const register: Register = on => {
       )
     }
 
-    // meters: label · bar · % left · note, the bar as wide as the pane allows
-    const meters: { name: string; left: number; note: string }[] = []
+    // meters, two to a row: label · bar · % used · note (the time until the reset, or the tokens)
+    const meters: { name: string; used: number; note: string }[] = []
     for (const limit of u?.limits ?? []) {
-      // A window whose reset time has passed is full again, whatever the last reading said.
+      // A window whose reset time has passed is unused again, whatever the last reading said.
       const hasReset = limit.resetsAt !== undefined && Date.parse(limit.resetsAt) <= now
       const reset = untilReset(limit.resetsAt, now)
       meters.push({
-        name: LIMIT_LABEL[limit.kind] ?? limit.kind,
-        left: hasReset ? 100 : Math.max(0, Math.round(100 - limit.percentUsed)),
-        note: hasReset ? 'just reset' : reset === '' ? '' : `${width >= 40 ? 'reset ' : ''}${reset}${limit.isCached ? '*' : ''}`,
+        name: limit.label ?? LIMIT_LABEL[limit.kind] ?? limit.kind,
+        used: hasReset ? 0 : Math.min(100, Math.max(0, Math.round(limit.percentUsed))),
+        note: hasReset ? 'reset' : reset === '' ? '' : `${reset}${limit.isCached ? '*' : ''}`,
       })
     }
     if (u?.percent !== undefined) {
-      meters.push({ name: 'ctx', left: 100 - u.percent, note: `${formatTokens(u.tokens ?? 0)}/${formatTokens(u.window)}` })
+      meters.push({ name: 'ctx', used: u.percent, note: `${formatTokens(u.tokens ?? 0)}/${formatTokens(u.window)}` })
     }
     // one empty row sets each section apart from the one above it
     const gap = row(' ')
-    if (meters.length > 0) top.push(gap, section('USAGE', '% left'))
-    const noteWidth = Math.max(0, ...meters.map(m => m.note.length))
-    const barWidth = Math.max(BAR_MIN, Math.min(BAR_MAX, width - GUTTER - 6 - (noteWidth > 0 ? noteWidth + 2 : 0)))
-    for (const m of meters) {
-      const { full, empty } = meterParts(m.left / 100, barWidth)
-      top.push(
-        row(
-          label(m.name),
-          <Text color={leftColor(m.left)}>{full}</Text>,
-          <Text dimColor>{empty}</Text>,
-          <Text bold>{` ${String(m.left).padStart(3)}%`}</Text>,
-          m.note !== '' && <Text dimColor>{'  ' + m.note.padStart(noteWidth)}</Text>,
-        ),
-      )
+    if (meters.length > 0) top.push(gap, section('USAGE', '% used'))
+    // Each column is as wide as its longest label and note; the bars share what
+    // is left. A pane too narrow for both keeps the notes, then the bars.
+    const columns = Math.min(METER_COLUMNS, meters.length)
+    const inColumn = (c: number) => meters.filter((_, i) => i % columns === c)
+    const labelWidth = (c: number) => (c === 0 ? GUTTER : Math.max(...inColumn(c).map(m => m.name.length)) + 1)
+    const noteWidth = (c: number) => Math.max(...inColumn(c).map(m => m.note.length))
+    const fixed = (hasNotes: boolean) => {
+      let sum = (columns - 1) * 2
+      for (let c = 0; c < columns; c++) sum += labelWidth(c) + 4 + (hasNotes && noteWidth(c) > 0 ? 1 + noteWidth(c) : 0)
+
+      return sum
+    }
+    const barFor = (hasNotes: boolean) => Math.min(BAR_MAX, Math.floor((width - fixed(hasNotes)) / Math.max(1, columns)) - 1)
+    const hasNotes = fixed(true) <= width && (barFor(true) >= BAR_MIN || barFor(false) < BAR_MIN)
+    const barWidth = barFor(hasNotes) >= BAR_MIN ? barFor(hasNotes) : 0
+    for (let at = 0; at < meters.length; at += columns) {
+      const cells = meters.slice(at, at + columns)
+      const spans: (JSX.Element | string)[] = []
+      cells.forEach((m, c) => {
+        const { full, empty } = meterParts(m.used / 100, barWidth)
+        const isLast = c === cells.length - 1
+        const note = hasNotes && noteWidth(c) > 0 ? ' ' + (isLast ? m.note : m.note.padEnd(noteWidth(c))) : ''
+        spans.push(
+          <Text dimColor>{m.name.padEnd(labelWidth(c))}</Text>,
+          <Text color={usedColor(m.used)}>{full}</Text>,
+          <Text dimColor>{empty + (barWidth > 0 ? ' ' : '')}</Text>,
+          <Text bold>{`${m.used}%`.padStart(4)}</Text>,
+          <Text dimColor>{(isLast ? note.trimEnd() : note) + (isLast ? '' : '  ')}</Text>,
+        )
+      })
+      top.push(row(...spans))
     }
 
     // info: one section for where the session runs and what it has loaded. The
@@ -697,13 +739,14 @@ export const register: Register = on => {
         } else {
           const sync = `${info.ahead > 0 ? ` ↑${info.ahead}` : ''}${info.behind > 0 ? ` ↓${info.behind}` : ''}`
           // Counts by kind of change, not the file names: the row stays one line however many files changed.
-          const kinds: { name: string; color: string; count: number }[] = [
-            { name: 'modified', color: 'yellow', count: 0 },
-            { name: 'added', color: 'green', count: 0 },
-            { name: 'deleted', color: 'red', count: 0 },
-            { name: 'renamed', color: 'cyan', count: 0 },
-            { name: 'untracked', color: 'magenta', count: 0 },
-            { name: 'conflict', color: 'red', count: 0 },
+          // Each kind leads with its mark, plain characters every terminal font has, and two spaces so the mark stands apart.
+          const kinds: { icon: string; name: string; color: string; count: number }[] = [
+            { icon: '±', name: 'modified', color: 'yellow', count: 0 },
+            { icon: '+', name: 'added', color: 'green', count: 0 },
+            { icon: '−', name: 'deleted', color: 'red', count: 0 },
+            { icon: '→', name: 'renamed', color: 'cyan', count: 0 },
+            { icon: '?', name: 'untracked', color: 'magenta', count: 0 },
+            { icon: '!', name: 'conflict', color: 'red', count: 0 },
           ]
           for (const line of info.files) {
             const code = line.slice(0, 2)
@@ -712,10 +755,10 @@ export const register: Register = on => {
           }
           infoRows.push(
             facts([
-              { text: `${info.branch}${sync}`, isBold: true, color: sync !== '' ? 'yellow' : undefined },
+              { text: `${GIT_BRANCH_ICON}  ${info.branch}${sync}`, isBold: true, color: sync !== '' ? 'yellow' : undefined },
               ...(info.files.length === 0
                 ? [{ text: '✓ clean', color: 'green' }]
-                : kinds.filter(kind => kind.count > 0).map(kind => ({ text: `${kind.count} ${kind.name}`, color: kind.color }))),
+                : kinds.filter(kind => kind.count > 0).map(kind => ({ text: `${kind.icon}  ${kind.count} ${kind.name}`, color: kind.color }))),
             ]),
           )
         }
@@ -912,7 +955,7 @@ export const register: Register = on => {
     )
   })
 
-  // ── the band: one quiet row; every percentage is what is LEFT, as in the pane ──
+  // ── the band: one quiet row; every percentage is what is USED, as in the pane ──
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (e.props.hasSurvey) return next(e)
 
@@ -921,17 +964,18 @@ export const register: Register = on => {
     const tools = await read($, turnTools)
 
     const spans: (JSX.Element | string)[] = []
-    const figure = (name: string, left: number) => {
+    const figure = (name: string, used: number) => {
       if (spans.length > 0) spans.push('  ')
-      spans.push(`${name} `, <Text color={leftColor(left)}>{left}%</Text>)
+      spans.push(`${name} `, <Text color={usedColor(used)}>{used}%</Text>)
     }
     const now = await $.clock.now()
     await read($, tick)
     for (const limit of u?.limits ?? []) {
+      if (limit.label !== undefined) continue // a limit scoped to one model is the pane's to show
       const hasReset = limit.resetsAt !== undefined && Date.parse(limit.resetsAt) <= now
-      figure(LIMIT_LABEL[limit.kind] ?? limit.kind, hasReset ? 100 : Math.max(0, Math.round(100 - limit.percentUsed)))
+      figure(LIMIT_LABEL[limit.kind] ?? limit.kind, hasReset ? 0 : Math.min(100, Math.max(0, Math.round(limit.percentUsed))))
     }
-    if (u?.percent !== undefined) figure('ctx', 100 - u.percent)
+    if (u?.percent !== undefined) figure('ctx', u.percent)
     const tail = [u?.usd !== undefined ? `~$${u.usd.toFixed(2)}` : '', `${tools} tool`].filter(Boolean).join(' · ')
 
     return (
