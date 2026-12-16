@@ -1,0 +1,29 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "session-dashboard",
+  "displayName": "Session Dashboard",
+  "version": "0.2.0",
+  "description": "Lightweight live dashboard showing quota usage, context window, workspace/model info, and git branch status.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open the live Session Dashboard",
+    "Show current quota limits, context usage, and git status",
+    "Help me set up the Antigravity CLI status line for Session Dashboard"
+  ],
+  "author": {
+    "name": "hoangcuong",
+    "url": "https://github.com/hoangcuongvnit"
+  },
+  "homepage": "https://github.com/hoangcuongvnit/session-dashboard",
+  "repository": "https://github.com/hoangcuongvnit/session-dashboard",
+  "license": "MIT",
+  "keywords": [
+    "dashboard",
+    "usage",
+    "quota",
+    "git",
+    "statusline",
+    "monitoring",
+    "telemetry"
+  ]
+}
