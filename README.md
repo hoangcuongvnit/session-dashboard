@@ -9,7 +9,15 @@ On **Google Antigravity**, a streamlined, lightweight layout focused on **USAGE*
 - **USAGE**: coloured `% used` meters laid out two to a row with time-until-reset countdowns (`2h30m`, `6d16h`, `*` cached, `reset` once elapsed) for 5-hour & 7-day quota limits (Gemini and Claude/GPT groups) plus context window `ctx` (`tokens/window`).
 - **INFO & Branch**: current folder on the rule (`~/…`, tail-preserving on narrow panes), git branch (`⎇` branch, `↑`/`↓` sync, `±` modified, `+` added, `−` deleted, `→` renamed, `?` untracked, `!` conflict, or `✓ clean`), active model, plan badge, and signed-in account.
 
-On **Claude Code**, the original four-section layout (`USAGE`, `FLOW`, `INFO`, `TOOLS`) remains available under `.claude-plugin/` and `hooks/`.
+On **Claude Code**, a single quiet row always visible just above the prompt box (no side pane):
+
+```text
+5h 24%  7d 13%  ctx 34%  │  ~$0.42 · 3 tool
+```
+
+- `5h` / `7d`: % of the 5-hour and 7-day limits used (green < 50%, yellow < 80%, red above), falling back to Claude Code's cached figures before the first response and to `0%` once a window has reset.
+- `ctx`: % of the context window filled.
+- `~$…`: the session's estimated cost; `N tool`: tool calls in the current turn.
 
 ---
 
@@ -115,8 +123,6 @@ claude plugin install session-dashboard --marketplace hoangcuongvnit/session-das
 ```
 
 In the desktop app, where `/plugin` does not run: click `+` next to the prompt box, then **Plugins**, **Add marketplace** with `hoangcuongvnit/session-dashboard`, then **Add plugin**.
-
-Use `/dash` to reopen the pane after closing it.
 
 ### Develop & Test (Claude Code)
 
